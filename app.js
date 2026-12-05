@@ -263,7 +263,7 @@ function homeStatus(text, error = false) {
 }
 
 function connectionDetail(c) {
-  if (c.kind === 'sqlite') return c.database;
+  if (c.kind === 'sqlite') return c.ssh ? `${c.database} on ${c.ssh}` : c.database;
   const where = `${c.user}@${c.host}${c.port === Dialects.for(c.kind).defaultPort ? '' : ':' + c.port}${c.database ? '/' + c.database : ''}`;
   return c.ssh ? `${where} via SSH ${c.ssh}` : where;
 }
