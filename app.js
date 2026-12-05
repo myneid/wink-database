@@ -1,5 +1,5 @@
 'use strict';
-/* global SQL, Grid, Editor */
+/* global SQL, Grid, Editor, Dialects */
 
 // ============================================================ DOM helpers
 
@@ -263,7 +263,8 @@ function homeStatus(text, error = false) {
 }
 
 function connectionDetail(c) {
-  const where = `${c.user}@${c.host}${c.port === 3306 ? '' : ':' + c.port}${c.database ? '/' + c.database : ''}`;
+  if (c.kind === 'sqlite') return c.database;
+  const where = `${c.user}@${c.host}${c.port === Dialects.for(c.kind).defaultPort ? '' : ':' + c.port}${c.database ? '/' + c.database : ''}`;
   return c.ssh ? `${where} via SSH ${c.ssh}` : where;
 }
 
@@ -291,7 +292,8 @@ function renderHome() {
   $('#connection-search').hidden = home.connections.length < 6;
   if (!home.connections.length) {
     list.replaceChildren(h('li.empty', {}, h('h2', { text: 'No connections yet' }),
-      h('p', {}, 'Create one, or import a URL like ', h('code', { text: 'mysql://user:pass@host:3306/db' }), '.'),
+      h('p', {}, 'Create one, or import a URL like ', h('code', { text: 'mysql://user:pass@host:3306/db' }), ', ',
+        h('code', { text: 'postgres://user@host/db' }), ' or ', h('code', { text: 'sqlite:///path/to/app.db' }), '.'),
       h('p', {}, 'To go through one of your Wink or Blink hosts, choose it under “Over SSH”, or add ', h('code', { text: '?ssh=alias' }), ' to the URL.')));
     return;
   }
@@ -304,6 +306,7 @@ function renderHome() {
     h('div.info', {},
       h('div.name', {}, c.title,
         c.environment && h('span.tag.env', { text: ENV_LABELS[c.environment], style: { background: envColor(c) } }),
+        c.kind && c.kind !== 'mysql' && h('span.tag', { text: c.kind === 'postgres' ? 'Postgres' : 'SQLite' }),
         c.ssh && h('span.tag', { text: 'SSH' }),
         c.readOnly && h('span.tag', { text: 'read-only' })),
       h('div.detail', { text: connectionDetail(c), title: connectionDetail(c) })),
@@ -340,10 +343,13 @@ function selectConnection(id) {
 // ============================================================ Workspace state
 
 let ws = null;
+/** The open connection's dialect (dialects.js). */
+let D = Dialects.mysql;
 
 function freshWorkspace(conn, info) {
   return {
-    conn, version: info.version || '', database: info.database || '', databases: [], tables: [], routines: [],
+    conn, version: info.version || '', database: info.database || '', databases: [], otherDatabases: [], tables: [], routines: [],
+    pgDatabase: conn.kind === 'postgres' ? info.database || '' : '',
     columns: new Map(), tabs: [], active: null, nextID: 1,
   };
 }
@@ -356,13 +362,16 @@ async function connect(id) {
   try {
     if (bridge.mode === 'legacy') {
       if (!await call('connect')) { homeStatus(''); return; }
-      info = { connection: { id: 'legacy', title: 'MySQL', readOnly: true, user: '', host: '127.0.0.1', port: 3306 } };
+      info = { connection: { id: 'legacy', kind: 'mysql', title: 'MySQL', readOnly: true, user: '', host: '127.0.0.1', port: 3306 } };
       const r = await q('SELECT VERSION(), DATABASE()');
       info.version = r.rows[0][0]; info.database = r.rows[0][1];
     } else info = await call('open', id);
   } catch (error) { homeStatus(message(error), true); return; }
   homeStatus('');
+  D = Dialects.for(info.connection.kind);
+  SQL.setDialect(D.kind);
   ws = freshWorkspace(info.connection, info);
+  if (D.kind !== 'mysql') { try { ws.database = await D.current(q); } catch (error) { status(message(error), true); } }
   $('#home').hidden = true;
   $('#workspace').hidden = false;
   renderToolbar();
@@ -393,9 +402,9 @@ function renderToolbar() {
   $('#env-dot').style.background = envColor(c);
   $('#env-dot').title = c.environment ? ENV_LABELS[c.environment] : '';
   $('#conn-title').textContent = c.title;
-  $('#conn-meta').textContent = bridge.mode === 'legacy' ? '' : connectionDetail({ ...c, database: '' });
+  $('#conn-meta').textContent = bridge.mode === 'legacy' ? '' : connectionDetail({ ...c, database: ws.pgDatabase });
   $('#badge-ro').hidden = !c.readOnly;
-  $('#server').textContent = ws.version ? (/mariadb/i.test(ws.version) ? 'MariaDB ' : 'MySQL ') + ws.version.replace(/-.*$/, '') : '';
+  $('#server').textContent = ws.version ? D.server(ws.version) : '';
   document.title = `${c.title} — Database Workbench`;
 }
 
@@ -410,42 +419,49 @@ function status(text, error = false) {
 
 async function loadDatabases() {
   try {
-    const r = await q('SHOW DATABASES', [], { maxRows: 10000 });
-    ws.databases = r.rows.map(row => row[0]);
-  } catch (error) { ws.databases = ws.database ? [ws.database] : []; status(message(error), true); }
+    const r = await D.databases(q);
+    ws.databases = r.schemas; ws.otherDatabases = r.others;
+  } catch (error) { ws.databases = ws.database ? [ws.database] : []; ws.otherDatabases = []; status(message(error), true); }
   const select = $('#database-select');
+  select.hidden = D.kind === 'sqlite';
+  select.setAttribute('aria-label', D.schemaWord === 'schema' ? 'Schema' : 'Database');
+  select.title = D.kind === 'postgres' ? `Schema in ${ws.pgDatabase}` : '';
   select.replaceChildren(
-    ...(ws.database ? [] : [h('option', { value: '', text: 'Choose database…' })]),
-    ...ws.databases.map(name => h('option', { value: name, text: name, selected: name === ws.database })));
+    ...(ws.database ? [] : [h('option', { value: '', text: `Choose ${D.schemaWord}…` })]),
+    ...ws.databases.map(name => h('option', { value: name, text: name, selected: name === ws.database })),
+    ws.otherDatabases.length ? h('optgroup', { label: 'Other databases (reconnects)' },
+      ...ws.otherDatabases.map(name => h('option', { value: '\u0001' + name, text: name }))) : null);
 }
 
+/** Selects a database (MySQL) or schema (PostgreSQL). A leading \u0001 means another PostgreSQL database. */
 async function useDatabase(name) {
   if (!name || name === ws.database) return;
+  const database = name.startsWith('\u0001');
+  if (database) {
+    name = name.slice(1);
+    // Tables of another database: close their tabs first (asks about unsaved edits).
+    for (const t of ws.tabs.filter(t => t.kind === 'table')) await closeTab(t.id);
+    if (ws.tabs.some(t => t.kind === 'table')) { $('#database-select').value = ws.database; return; }
+  }
   try {
-    await q('USE ' + SQL.ident(name));
-    ws.database = name;
+    ws.database = await D.use(q, name, { database });
+    if (database) { ws.pgDatabase = name; ws.columns = new Map(); renderToolbar(); }
     await loadDatabases();
     await loadObjects();
     saveSession();
-    status(`Using ${name}.`);
+    status(database ? `Connected to ${name}.` : `Using ${name}.`);
   } catch (error) { status(message(error), true); $('#database-select').value = ws.database; }
 }
 
-const parseEnum = type => {
-  const m = /^enum\((.*)\)$/i.exec(type || '');
-  return m ? [...m[1].matchAll(/'((?:[^']|'')*)'/g)].map(x => x[1].replaceAll("''", "'").replaceAll('\\\\', '\\')) : null;
-};
-
-function columnInfo(row) {
-  const [table, name, type, dataType, nullable, def, key, extra, comment, charset, collation] = row;
-  return {
-    table, name, type, dataType, nullable: nullable === 'YES', default: def, key, extra: extra || '', comment: comment || '', charset, collation,
-    autoIncrement: /auto_increment/i.test(extra || ''), generated: /\b(VIRTUAL|STORED) GENERATED\b/i.test(extra || ''), enum: parseEnum(type),
-  };
+/** After a statement that may have switched database or schema. */
+async function refreshCurrent() {
+  try {
+    if (D.kind === 'postgres') { ws.pgDatabase = (await q('SELECT current_database()')).rows[0][0]; ws.columns = new Map(); renderToolbar(); }
+    ws.database = await D.current(q);
+    await loadDatabases();
+    await loadObjects();
+  } catch { /* ignore */ }
 }
-
-const COLUMNS_SQL = `SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, DATA_TYPE, IS_NULLABLE, COLUMN_DEFAULT, COLUMN_KEY, EXTRA, COLUMN_COMMENT,
-  CHARACTER_SET_NAME, COLLATION_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ?`;
 
 async function loadObjects() {
   ws.tables = []; ws.routines = [];
@@ -453,31 +469,22 @@ async function loadObjects() {
   if (!ws.database) { renderSidebar(); return; }
   const db = ws.database;
   try {
-    const t = await q(`SELECT TABLE_NAME, TABLE_TYPE, ENGINE, TABLE_ROWS, DATA_LENGTH + INDEX_LENGTH, TABLE_COMMENT
-      FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME`, [db], { maxRows: 50000 });
-    ws.tables = t.rows.map(([name, type, engine, rows, size, comment]) => ({
-      name, view: type === 'VIEW', type, engine, rows: rows === null ? null : Number(rows), size: Number(size || 0), comment }));
-    const c = await q(COLUMNS_SQL + ' ORDER BY TABLE_NAME, ORDINAL_POSITION', [db], { maxRows: 50000, maxCell: 1024 });
+    ws.tables = await D.tables(q, db);
     const grouped = new Map();
-    for (const row of c.rows) {
-      const info = columnInfo(row);
+    for (const info of await D.columns(q, db)) {
       const key = db + '\0' + info.table;
       if (!grouped.has(key)) grouped.set(key, []);
       grouped.get(key).push(info);
     }
     for (const [key, cols] of grouped) ws.columns.set(key, cols);
-    const r = await q('SELECT ROUTINE_NAME, ROUTINE_TYPE FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ? ORDER BY ROUTINE_NAME', [db], { maxRows: 10000 });
-    ws.routines = r.rows.map(([name, type]) => ({ name, type }));
+    ws.routines = await D.routines(q, db);
   } catch (error) { status(message(error), true); }
   renderSidebar();
 }
 
 async function columnsFor(table, db = ws.database) {
   const key = db + '\0' + table;
-  if (!ws.columns.has(key)) {
-    const r = await q(COLUMNS_SQL + ' AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION', [db, table], { maxRows: 5000 });
-    ws.columns.set(key, r.rows.map(columnInfo));
-  }
+  if (!ws.columns.has(key)) ws.columns.set(key, await D.columns(q, db, table));
   return ws.columns.get(key);
 }
 
@@ -489,7 +496,7 @@ function renderSidebar() {
   const active = ws.tabs.find(t => t.id === ws.active);
   const match = name => !filter || name.toLowerCase().includes(filter);
   if (!ws.database) {
-    nav.replaceChildren(h('p.note', { text: ws.databases.length ? 'Choose a database above.' : 'No databases are visible to this user.' }));
+    nav.replaceChildren(h('p.note', { text: ws.databases.length ? `Choose a ${D.schemaWord} above.` : `No ${D.schemaWord}s are visible to this user.` }));
     $('#object-count').textContent = '';
     return;
   }
@@ -497,7 +504,7 @@ function renderSidebar() {
     class: active?.kind === 'table' && active.name === item.name && active.db === ws.database && item.type !== 'PROCEDURE' && item.type !== 'FUNCTION' ? 'active' : '',
     title: [item.name, item.comment, item.engine, item.size ? bytes(item.size) : ''].filter(Boolean).join(' · '),
     onclick: () => open(item), oncontextmenu: event => { event.preventDefault(); objectMenu(item, event.clientX, event.clientY); },
-  }, h('span.icon', { text: icon }), h('span.label', { text: item.name }), item.rows !== undefined && item.rows !== null && !item.view && h('span.count', { text: compact(item.rows) })))] : [];
+  }, h('span.icon', { text: icon }), h('span.label', { text: item.label ?? item.name }), item.rows !== undefined && item.rows !== null && !item.view && h('span.count', { text: compact(item.rows) })))] : [];
   const tables = ws.tables.filter(t => !t.view && match(t.name));
   const views = ws.tables.filter(t => t.view && match(t.name));
   const routines = ws.routines.filter(r => match(r.name));
@@ -505,7 +512,7 @@ function renderSidebar() {
     ...section('Tables', tables, '▦', t => openTable(t.name)),
     ...section('Views', views, '◫', t => openTable(t.name)),
     ...section('Routines', routines, 'ƒ', r => showRoutine(r)));
-  if (!nav.children.length) nav.append(h('p.note', { text: filter ? 'No matches.' : 'This database is empty.' }));
+  if (!nav.children.length) nav.append(h('p.note', { text: filter ? 'No matches.' : `This ${D.schemaWord} is empty.` }));
   $('#object-count').textContent = plural(ws.tables.length, 'object');
 }
 
@@ -515,7 +522,7 @@ function objectMenu(item, x, y) {
       { label: 'Show Definition', run: () => showRoutine(item) },
       { label: 'Copy Name', run: () => UI.copy(item.name) },
       '-',
-      { label: `Drop ${item.type.toLowerCase()}…`, danger: true, disabled: ws.conn.readOnly, run: () => runDDL(`DROP ${item.type} ${SQL.qualified(ws.database, item.name)}`, { danger: true, confirmName: item.name }) },
+      { label: `Drop ${item.type.toLowerCase()}…`, danger: true, disabled: ws.conn.readOnly, run: () => runDDL(D.dropRoutine(ws.database, item), { danger: true, confirmName: item.name }) },
     ]);
     return;
   }
@@ -528,20 +535,20 @@ function objectMenu(item, x, y) {
     '-',
     { label: 'Copy Name', run: () => UI.copy(item.name) },
     { label: 'Copy CREATE Statement', run: async () => {
-      try { const r = await q(`SHOW CREATE ${item.view ? 'VIEW' : 'TABLE'} ${t}`); UI.copyDialog(r.rows[0][1] + ';', `CREATE ${item.view ? 'VIEW' : 'TABLE'} ${item.name}`); }
+      try { UI.copyDialog(await D.createStatement(q, ws.database, item), `CREATE ${item.view ? 'VIEW' : 'TABLE'} ${item.name}`); }
       catch (e) { status(message(e), true); } } },
     { label: 'Export Rows', submenu: ['SQL INSERT', 'CSV', 'JSON'].map(format => ({ label: format, run: () => exportTable(item.name, format) })) },
     '-',
-    { label: 'Rename…', disabled: ro, run: async () => {
+    (!item.view || D.renameViews) && { label: 'Rename…', disabled: ro, run: async () => {
       const name = await UI.prompt(`Rename ${item.name}`, { value: item.name, label: 'Rename' });
-      if (name && name !== item.name) runDDL(`RENAME TABLE ${t} TO ${SQL.qualified(ws.database, name)}`);
+      if (name && name !== item.name) runDDL(D.rename(ws.database, item, name));
     } },
-    !item.view && { label: 'Duplicate Structure…', disabled: ro, run: async () => {
+    !item.view && D.duplicate && { label: 'Duplicate Structure…', disabled: ro, run: async () => {
       const name = await UI.prompt(`Duplicate ${item.name}`, { text: 'Creates an empty table with the same columns and indexes.', value: item.name + '_copy', label: 'Create' });
-      if (name) runDDL(`CREATE TABLE ${SQL.qualified(ws.database, name)} LIKE ${t}`);
+      if (name) runDDL(D.duplicateStructure(ws.database, item, name));
     } },
-    !item.view && { label: 'Truncate…', danger: true, disabled: ro, run: () => runDDL(`TRUNCATE TABLE ${t}`, { danger: true, confirmName: item.name }) },
-    { label: `Drop ${item.view ? 'View' : 'Table'}…`, danger: true, disabled: ro, run: () => runDDL(`DROP ${item.view ? 'VIEW' : 'TABLE'} ${t}`, { danger: true, confirmName: item.name }) },
+    !item.view && { label: 'Truncate…', danger: true, disabled: ro, run: () => runDDL(D.truncate(ws.database, item), { danger: true, confirmName: item.name }) },
+    { label: `Drop ${item.view ? 'View' : 'Table'}…`, danger: true, disabled: ro, run: () => runDDL(`DROP ${item.type === 'MATERIALIZED VIEW' ? 'MATERIALIZED VIEW' : item.view ? 'VIEW' : 'TABLE'} ${t}`, { danger: true, confirmName: item.name }) },
   ]);
 }
 
@@ -555,16 +562,14 @@ async function exportTable(name, format) {
 }
 
 async function showRoutine(routine) {
-  try {
-    const r = await q(`SHOW CREATE ${routine.type} ${SQL.qualified(ws.database, routine.name)}`, [], { maxCell: 1 << 20 });
-    const body = r.rows[0][2];
-    newQuery('DELIMITER //\n' + (body ? SQL.plain(body) : '-- You need more privileges to see this definition.') + ' //\nDELIMITER ;\n', routine.name);
-  } catch (error) { status(message(error), true); }
+  try { newQuery(await D.routineSource(q, ws.database, routine), routine.label ?? routine.name); }
+  catch (error) { status(message(error), true); }
 }
 
 /** Confirms and runs one DDL statement, then refreshes. */
 async function runDDL(sql, { danger = false, confirmName = null, then } = {}) {
   if (ws.conn.readOnly) { status('This connection is read-only.', true); return false; }
+  if (!sql) { status('Nothing to change.'); return false; }
   const body = h('div', {}, h('pre.sql', { text: sql }));
   let input = null;
   if (confirmName && (danger && ws.conn.environment === 'production')) {
@@ -665,7 +670,7 @@ function saveSession() {
 
 async function restoreSession() {
   const saved = store.data.sessions[ws.conn.id];
-  if (saved?.db && saved.db !== ws.database && ws.databases.includes(saved.db) && !ws.conn.database) await useDatabase(saved.db);
+  if (saved?.db && saved.db !== ws.database && ws.databases.includes(saved.db) && (!ws.conn.database || D.kind === 'postgres')) await useDatabase(saved.db);
   for (const t of saved?.tabs || []) {
     if (t.kind === 'table' && t.db === ws.database && tableInfo(t.name)) openTable(t.name, t.view, { quiet: true });
     if (t.kind === 'query') newQuery(t.sql, t.name, { quiet: true });
@@ -681,7 +686,7 @@ function gridColumns(resultColumns, info = []) {
     const meta = info.find(c => c.name === rc.name);
     return meta ? { ...meta, type: meta.type } : {
       name: rc.name, type: (rc.type || '').toLowerCase(), key: rc.flags?.includes('primary_key') ? 'PRI' : '', nullable: !rc.flags?.includes('not_null'),
-      numeric: /^(LONG|LONGLONG|SHORT|TINY|INT24|NEWDECIMAL|DECIMAL|DOUBLE|FLOAT|YEAR|BIT)$/.test(rc.type || ''),
+      numeric: /^(LONG|LONGLONG|SHORT|TINY|INT24|NEWDECIMAL|DECIMAL|DOUBLE|FLOAT|YEAR|BIT|INT2|INT4|INT8|OID|NUMERIC|FLOAT4|FLOAT8|MONEY|INTEGER|REAL)$/.test(rc.type || ''),
     };
   });
 }
@@ -788,8 +793,10 @@ function tableTab(name, initialView) {
       const sql = `SELECT * FROM ${SQL.qualified(tab.db, name)}${where.sql}${order} LIMIT ${tab.pageSize} OFFSET ${tab.page * tab.pageSize}`;
       const started = performance.now();
       const r = await q(sql, where.params, { maxRows: tab.pageSize, maxCell: 4096 });
-      const readOnly = ws.conn.readOnly || tab.view;
-      const reason = ws.conn.readOnly ? 'This connection is read-only.' : tab.view ? 'Views are read-only here.' : '';
+      // Without a key, MySQL edits match every column with LIMIT 1; the others can't limit an UPDATE.
+      const keyless = !keyCols.length && !D.limitOne;
+      const readOnly = ws.conn.readOnly || tab.view || keyless;
+      const reason = ws.conn.readOnly ? 'This connection is read-only.' : tab.view ? 'Views are read-only here.' : keyless ? 'Tables without a primary key are read-only here.' : '';
       grid.options.canEditReason = reason;
       grid.setData(gridColumns(r.columns, columnsInfo), r.rows, {
         editable: !readOnly, keyColumns: keyCols, sort: tab.sort, emptyText: tab.filters.length ? 'No rows match the filter.' : 'This table is empty.' });
@@ -868,7 +875,7 @@ function tableTab(name, initialView) {
 
   // ---- Saving
   function statements() {
-    return SQL.changeStatements(tab.db, name, grid.changes(), { limitOne: !keyCols.length });
+    return SQL.changeStatements(tab.db, name, grid.changes(), { limitOne: !keyCols.length && D.limitOne });
   }
   async function previewChanges() {
     const list = statements();
@@ -908,11 +915,7 @@ function tableTab(name, initialView) {
     // MUL: this column references another table; PRI: other tables reference this one.
     try {
       const outgoing = column.key !== 'PRI';
-      const r = await q(outgoing
-        ? `SELECT REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE
-           WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = ? AND REFERENCED_TABLE_NAME IS NOT NULL`
-        : `SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE
-           WHERE REFERENCED_TABLE_SCHEMA = ? AND REFERENCED_TABLE_NAME = ? AND REFERENCED_COLUMN_NAME = ?`, [tab.db, name, column.name]);
+      const r = { rows: await D.references(q, tab.db, name, column.name, outgoing) };
       if (!r.rows.length) { status(outgoing ? `${column.name} has no foreign key.` : `No foreign keys reference ${name}.${column.name}.`); return; }
       const open = ([db, table, col]) => {
         if (db !== ws.database) { newQuery(`SELECT * FROM ${SQL.qualified(db, table)} WHERE ${SQL.ident(col)} = ${SQL.literal(value)} LIMIT 100;`); return; }
@@ -939,58 +942,33 @@ function tableTab(name, initialView) {
     try {
       const cols = await columnsFor(name, tab.db);
       columnsInfo = cols;
-      const t = SQL.qualified(tab.db, name);
-      const [stats, indexes, fks, ddl] = [
-        await q(`SELECT ENGINE, TABLE_ROWS, AVG_ROW_LENGTH, DATA_LENGTH, INDEX_LENGTH, AUTO_INCREMENT, CREATE_TIME, UPDATE_TIME, TABLE_COLLATION, TABLE_COMMENT
-          FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?`, [tab.db, name]),
-        tab.view ? { rows: [] } : await q(`SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME, SUB_PART, INDEX_TYPE, INDEX_COMMENT FROM information_schema.STATISTICS
-          WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY INDEX_NAME = 'PRIMARY' DESC, INDEX_NAME, SEQ_IN_INDEX`, [tab.db, name]),
-        tab.view ? { rows: [] } : await q(`SELECT k.CONSTRAINT_NAME, k.COLUMN_NAME, k.REFERENCED_TABLE_SCHEMA, k.REFERENCED_TABLE_NAME, k.REFERENCED_COLUMN_NAME, r.UPDATE_RULE, r.DELETE_RULE
-          FROM information_schema.KEY_COLUMN_USAGE k JOIN information_schema.REFERENTIAL_CONSTRAINTS r
-            ON r.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA AND r.CONSTRAINT_NAME = k.CONSTRAINT_NAME AND r.TABLE_NAME = k.TABLE_NAME
-          WHERE k.TABLE_SCHEMA = ? AND k.TABLE_NAME = ? AND k.REFERENCED_TABLE_NAME IS NOT NULL ORDER BY k.CONSTRAINT_NAME, k.ORDINAL_POSITION`, [tab.db, name]),
-        await q(`SHOW CREATE ${tab.view ? 'VIEW' : 'TABLE'} ${t}`, [], { maxCell: 1 << 20 }),
-      ];
+      const st = await D.structure(q, tab.db, name, tab.view);
       const ro = ws.conn.readOnly || tab.view;
-      const s = stats.rows[0] || [];
-      const infoItems = tab.view ? [['Type', 'View']] : [
-        ['Engine', s[0]], ['Rows (estimate)', s[1] === null ? '—' : Number(s[1]).toLocaleString()], ['Data', bytes(s[3])], ['Indexes', bytes(s[4])],
-        ['Avg row', bytes(s[2])], ['Next auto-increment', s[5] ?? '—'], ['Collation', s[8]], ['Created', s[6] || '—'], ['Updated', s[7] || '—']];
       const table = (headers, rows) => h('table.plain', {}, h('thead', {}, h('tr', {}, ...headers.map(x => h('th', { text: x })))), h('tbody', {}, ...rows));
-      const actions = (...buttons) => h('td', {}, h('div.row-actions', {}, ...buttons));
+      const actions = (...buttons) => h('td', {}, h('div.row-actions', {}, ...buttons.filter(Boolean)));
       const small = (label, run, danger) => h('button.button.small', { text: label, class: danger ? 'danger' : '', disabled: ro, onclick: run });
-
-      // Group index rows by name.
-      const indexMap = new Map();
-      for (const [iname, nonUnique, col, sub, type, comment] of indexes.rows) {
-        if (!indexMap.has(iname)) indexMap.set(iname, { name: iname, unique: nonUnique === '0', type, comment, columns: [] });
-        indexMap.get(iname).columns.push(col + (sub ? `(${sub})` : ''));
-      }
-      const fkMap = new Map();
-      for (const [cname, col, rdb, rtable, rcol, onUpdate, onDelete] of fks.rows) {
-        if (!fkMap.has(cname)) fkMap.set(cname, { name: cname, columns: [], rdb, rtable, rcolumns: [], onUpdate, onDelete });
-        fkMap.get(cname).columns.push(col); fkMap.get(cname).rcolumns.push(rcol);
-      }
-      const ddlText = (ddl.rows[0]?.[1] ?? '') + ';';
+      const shown = v => v && typeof v === 'object' ? bytes(v.bytes) : v;
+      const ddlText = st.ddl;
+      const edit = D.columnEdit === 'rename' ? 'Rename' : 'Edit';
       structureView.replaceChildren(
         h('section', {}, h('h2', {}, tab.view ? 'View' : 'Table', h('span.spacer')),
-          s[9] ? h('p.muted', { text: s[9] }) : null,
-          h('dl.info-grid', {}, ...infoItems.map(([k, v]) => h('div', {}, h('dt', { text: k }), h('dd', { text: v ?? '—' }))))),
+          st.comment ? h('p.muted', { text: st.comment }) : null,
+          h('dl.info-grid', {}, ...st.info.map(([k, v]) => h('div', {}, h('dt', { text: k }), h('dd', { text: shown(v) ?? '—' }))))),
         h('section', {}, h('h2', {}, `Columns (${cols.length})`, h('span.spacer'), !ro && small('＋ Column', () => columnDialog(null))),
           table(['#', 'Name', 'Type', 'Nullable', 'Default', 'Key', 'Extra', 'Comment', ''], cols.map((c, i) => h('tr', { class: ro ? '' : 'clickable', ondblclick: () => !ro && !c.generated && columnDialog(c) },
             h('td.muted', { text: i + 1 }), h('td.mono', { text: c.name }), h('td.mono', { text: c.type }), h('td', { text: c.nullable ? 'YES' : 'NO' }),
             h('td.mono', { text: c.default === null ? (c.nullable ? 'NULL' : '—') : c.default }), h('td', { text: c.key }), h('td.muted', { text: c.extra }), h('td.muted', { text: c.comment }),
-            ro ? h('td') : actions(small('Edit', () => columnDialog(c)), small('Drop', () => runDDL(`ALTER TABLE ${t} DROP COLUMN ${SQL.ident(c.name)}`, { danger: true, confirmName: c.name }), true)))))),
-        tab.view ? null : h('section', {}, h('h2', {}, `Indexes (${indexMap.size})`, h('span.spacer'), !ro && small('＋ Index', () => indexDialog(cols))),
-          indexMap.size ? table(['Name', 'Columns', 'Unique', 'Type', 'Comment', ''], [...indexMap.values()].map(ix => h('tr', {},
+            ro ? h('td') : actions(small(edit, () => columnDialog(c)), small('Drop', () => runDDL(D.dropColumn(tab.db, name, c.name), { danger: true, confirmName: c.name }), true)))))),
+        tab.view ? null : h('section', {}, h('h2', {}, `Indexes (${st.indexes.length})`, h('span.spacer'), !ro && small('＋ Index', () => indexDialog(cols))),
+          st.indexes.length ? table(['Name', 'Columns', 'Unique', 'Type', 'Comment', ''], st.indexes.map(ix => h('tr', {},
             h('td.mono', { text: ix.name }), h('td.mono', { text: ix.columns.join(', ') }), h('td', { text: ix.unique ? 'YES' : '' }), h('td', { text: ix.type }), h('td.muted', { text: ix.comment }),
-            ro ? h('td') : actions(small('Drop', () => runDDL(`ALTER TABLE ${t} ${ix.name === 'PRIMARY' ? 'DROP PRIMARY KEY' : 'DROP INDEX ' + SQL.ident(ix.name)}`, { danger: true }), true))))) : h('p.muted', { text: 'No indexes.' })),
-        tab.view ? null : h('section', {}, h('h2', {}, `Foreign keys (${fkMap.size})`, h('span.spacer'), !ro && small('＋ Foreign key', () => foreignKeyDialog(cols))),
-          fkMap.size ? table(['Name', 'Columns', 'References', 'On update', 'On delete', ''], [...fkMap.values()].map(fk => h('tr', {},
+            ro || !ix.drop ? h('td') : actions(small('Drop', () => runDDL(ix.drop, { danger: true }), true))))) : h('p.muted', { text: 'No indexes.' })),
+        tab.view ? null : h('section', {}, h('h2', {}, `Foreign keys (${st.foreignKeys.length})`, h('span.spacer'), !ro && D.foreignKeys && small('＋ Foreign key', () => foreignKeyDialog(cols))),
+          st.foreignKeys.length ? table(['Name', 'Columns', 'References', 'On update', 'On delete', ''], st.foreignKeys.map(fk => h('tr', {},
             h('td.mono', { text: fk.name }), h('td.mono', { text: fk.columns.join(', ') }),
             h('td.mono', {}, h('button.link-button', { text: `${fk.rdb === tab.db ? '' : fk.rdb + '.'}${fk.rtable}(${fk.rcolumns.join(', ')})`, onclick: () => fk.rdb === ws.database && openTable(fk.rtable) })),
             h('td', { text: fk.onUpdate }), h('td', { text: fk.onDelete }),
-            ro ? h('td') : actions(small('Drop', () => runDDL(`ALTER TABLE ${t} DROP FOREIGN KEY ${SQL.ident(fk.name)}`, { danger: true }), true))))) : h('p.muted', { text: 'No foreign keys.' })),
+            ro || !fk.drop ? h('td') : actions(small('Drop', () => runDDL(fk.drop, { danger: true }), true))))) : h('p.muted', { text: 'No foreign keys.' })),
         h('section', {}, h('h2', {}, 'DDL', h('span.spacer'),
           h('button.button.small', { text: 'Copy', onclick: () => UI.copy(ddlText) }),
           h('button.button.small', { text: 'Open in Editor', onclick: () => newQuery(ddlText + '\n', name + ' DDL') })),
@@ -1001,65 +979,56 @@ function tableTab(name, initialView) {
   }
 
   async function columnDialog(existing) {
-    const t = SQL.qualified(tab.db, name);
     const cols = await columnsFor(name, tab.db);
+    const renameOnly = existing && D.columnEdit === 'rename';
     const field = (value = '', placeholder = '') => h('input', { type: 'text', value, placeholder, spellcheck: false });
     const nameInput = field(existing?.name ?? '', 'column_name');
     const typeInput = field(existing?.type ?? 'varchar(255)', 'varchar(255)');
     typeInput.setAttribute('list', 'column-types');
-    const types = h('datalist', { id: 'column-types' }, ...['int', 'int unsigned', 'bigint unsigned', 'tinyint(1)', 'decimal(10,2)', 'varchar(255)', 'char(36)', 'text', 'mediumtext', 'longtext', 'json',
-      'datetime', 'timestamp', 'date', 'time', 'blob', 'enum(\'a\',\'b\')', 'boolean', 'double', 'float'].map(v => h('option', { value: v })));
+    const types = h('datalist', { id: 'column-types' }, ...D.columnTypes.map(v => h('option', { value: v })));
     const nullable = h('input', { type: 'checkbox', checked: existing ? existing.nullable : true });
     const defaultMode = h('select', {}, ...[['none', 'No default'], ['null', 'NULL'], ['value', 'Value'], ['expr', 'Expression']].map(([v, l]) => h('option', { value: v, text: l })));
     const defaultValue = field('', 'value or CURRENT_TIMESTAMP');
     if (existing) {
-      if (/DEFAULT_GENERATED/i.test(existing.extra)) { defaultMode.value = 'expr'; defaultValue.value = existing.default; }
+      if (existing.expressionDefault) { defaultMode.value = 'expr'; defaultValue.value = existing.default; }
       else if (existing.default !== null) { defaultMode.value = 'value'; defaultValue.value = existing.default; }
       else defaultMode.value = existing.nullable ? 'null' : 'none';
     }
     const auto = h('input', { type: 'checkbox', checked: existing?.autoIncrement });
     const comment = field(existing?.comment ?? '', 'Optional');
     const position = h('select', {}, h('option', { value: '', text: existing ? 'Keep position' : 'At the end' }), h('option', { value: 'FIRST', text: 'First' }),
-      ...cols.filter(c => c.name !== existing?.name).map(c => h('option', { value: 'AFTER ' + SQL.ident(c.name), text: 'After ' + c.name })));
+      ...cols.filter(c => c.name !== existing?.name).map(c => h('option', { value: 'after:' + c.name, text: 'After ' + c.name })));
+    for (const input of [typeInput, nullable, defaultMode, defaultValue, auto, comment, position]) input.disabled = renameOnly;
     const preview = h('pre.sql');
-    const build = () => {
-      const parts = [SQL.ident(nameInput.value.trim()), typeInput.value.trim()];
-      if (existing?.collation && typeInput.value.trim() === existing.type && existing.charset) parts.push(`CHARACTER SET ${existing.charset} COLLATE ${existing.collation}`);
-      parts.push(nullable.checked ? 'NULL' : 'NOT NULL');
-      if (defaultMode.value === 'null') parts.push('DEFAULT NULL');
-      if (defaultMode.value === 'value') parts.push('DEFAULT ' + SQL.literal(defaultValue.value));
-      if (defaultMode.value === 'expr' && defaultValue.value.trim()) parts.push('DEFAULT ' + (/^[\w() ]+$/.test(defaultValue.value.trim()) && !/^\(/.test(defaultValue.value.trim()) ? defaultValue.value.trim() : `(${defaultValue.value.trim()})`));
-      const onUpdate = /on update (\S+(?:\(\d*\))?)/i.exec(existing?.extra || '');
-      if (onUpdate) parts.push('ON UPDATE ' + onUpdate[1]);
-      if (auto.checked) parts.push('AUTO_INCREMENT');
-      if (comment.value) parts.push('COMMENT ' + SQL.literal(comment.value));
-      if (position.value) parts.push(position.value);
-      return `ALTER TABLE ${t} ${existing ? 'CHANGE COLUMN ' + SQL.ident(existing.name) : 'ADD COLUMN'} ${parts.join(' ')}`;
-    };
-    const update = () => { defaultValue.hidden = defaultMode.value === 'none' || defaultMode.value === 'null'; preview.textContent = build() + ';'; };
+    const build = () => D.columnSQL(tab.db, name, existing, {
+      name: nameInput.value.trim(), type: typeInput.value.trim(), nullable: nullable.checked, defaultMode: defaultMode.value, defaultValue: defaultValue.value,
+      auto: auto.checked, comment: comment.value, position: position.value });
+    const update = () => { defaultValue.hidden = defaultMode.value === 'none' || defaultMode.value === 'null'; const sql = build(); preview.textContent = sql ? sql + ';' : '-- No changes'; };
     const body = h('div', {}, types, h('div.form', { oninput: update, onchange: update },
       h('label', { text: 'Name' }), nameInput, h('label', { text: 'Type' }), typeInput,
       h('label', { text: 'Default' }), h('div.inline', {}, defaultMode, defaultValue),
-      h('label', { text: '' }), h('div.inline', {}, h('label.check', {}, nullable, 'Nullable'), h('label.check', {}, auto, 'Auto increment')),
-      h('label', { text: 'Comment' }), comment, h('label', { text: 'Position' }), position,
+      h('label', { text: '' }), h('div.inline', {}, h('label.check', {}, nullable, 'Nullable'), D.autoLabel && h('label.check', {}, auto, D.autoLabel)),
+      D.columnComment && h('label', { text: 'Comment' }), D.columnComment && comment,
+      D.columnPosition && h('label', { text: 'Position' }), D.columnPosition && position,
+      renameOnly && h('p.muted.full', { text: 'SQLite can rename a column but not change it. To change its type or default, create a new table and copy the rows.' }),
       h('div.full', {}, preview)));
     update();
-    const ok = await UI.modal({ title: existing ? `Edit column ${existing.name}` : `Add column to ${name}`, body, wide: true,
+    const ok = await UI.modal({ title: existing ? `${renameOnly ? 'Rename' : 'Edit'} column ${existing.name}` : `Add column to ${name}`, body, wide: true,
       buttons: [{ label: 'Cancel', value: false }, { label: existing ? 'Save Column' : 'Add Column', primary: true, value: true, run: () => { if (!nameInput.value.trim() || !typeInput.value.trim()) return false; } }] });
     if (ok) runDDL(build(), { then: () => loadStructure() });
   }
 
   async function indexDialog(cols) {
-    const t = SQL.qualified(tab.db, name);
     const nameInput = h('input', { type: 'text', placeholder: 'idx_name' });
-    const kind = h('select', {}, ...['INDEX', 'UNIQUE INDEX', 'FULLTEXT INDEX', 'PRIMARY KEY'].map(k => h('option', { value: k, text: k })));
+    const kind = h('select', {}, ...D.indexKinds.map(k => h('option', { value: k, text: k })));
     const picks = cols.map(c => ({ c, box: h('input', { type: 'checkbox' }) }));
     const order = [];
     const preview = h('pre.sql');
     const build = () => {
-      const list = order.filter(o => o.box.checked).map(o => SQL.ident(o.c.name)).join(', ');
-      return kind.value === 'PRIMARY KEY' ? `ALTER TABLE ${t} ADD PRIMARY KEY (${list})`
-        : `ALTER TABLE ${t} ADD ${kind.value} ${SQL.ident(nameInput.value || 'idx_' + order.filter(o => o.box.checked).map(o => o.c.name).join('_'))} (${list})`;
+      const picked = order.filter(o => o.box.checked).map(o => o.c.name);
+      // PostgreSQL and SQLite index names share a namespace with tables, so include the table.
+      const fallback = D.kind === 'mysql' ? 'idx_' + picked.join('_') : `${name}_${picked.join('_')}_idx`;
+      return D.indexSQL(tab.db, name, kind.value, nameInput.value || fallback, picked);
     };
     for (const p of picks) p.box.addEventListener('change', () => { if (p.box.checked) order.push(p); else order.splice(order.indexOf(p), 1); preview.textContent = build() + ';'; });
     const body = h('div', { oninput: () => { preview.textContent = build() + ';'; }, onchange: () => { preview.textContent = build() + ';'; } },
@@ -1073,7 +1042,6 @@ function tableTab(name, initialView) {
   }
 
   async function foreignKeyDialog(cols) {
-    const t = SQL.qualified(tab.db, name);
     const column = h('select', {}, ...cols.map(c => h('option', { value: c.name, text: c.name })));
     const refTable = h('select', {}, ...ws.tables.filter(x => !x.view).map(x => h('option', { value: x.name, text: x.name })));
     const refColumn = h('select');
@@ -1082,7 +1050,7 @@ function tableTab(name, initialView) {
     const onUpdate = h('select', {}, ...rules.map(r => h('option', { value: r, text: r })));
     const nameInput = h('input', { type: 'text', placeholder: 'fk_name (optional)' });
     const preview = h('pre.sql');
-    const build = () => `ALTER TABLE ${t} ADD ${nameInput.value ? 'CONSTRAINT ' + SQL.ident(nameInput.value) + ' ' : ''}FOREIGN KEY (${SQL.ident(column.value)}) REFERENCES ${SQL.ident(refTable.value)} (${SQL.ident(refColumn.value)}) ON DELETE ${onDelete.value} ON UPDATE ${onUpdate.value}`;
+    const build = () => D.foreignKeySQL(tab.db, name, { name: nameInput.value, column: column.value, rtable: refTable.value, rcolumn: refColumn.value, onDelete: onDelete.value, onUpdate: onUpdate.value });
     const fillRef = async () => {
       const rc = await columnsFor(refTable.value, tab.db);
       refColumn.replaceChildren(...rc.map(c => h('option', { value: c.name, text: c.name, selected: c.key === 'PRI' })));
@@ -1253,7 +1221,7 @@ function queryTab(initial, name) {
     if (grid.pending && !await UI.confirm('Discard uncommitted result edits?', '', { label: 'Discard', danger: true })) return;
     let list = all ? SQL.split(editor.value) : [editor.target()].filter(Boolean);
     if (!list.length) { status('Nothing to run.'); return; }
-    if (explain) list = list.map(s => ({ ...s, sql: /^\s*explain\b/i.test(s.sql) ? s.sql : 'EXPLAIN ' + s.sql }));
+    if (explain) list = list.map(s => ({ ...s, sql: D.explain(s.sql) }));
     // Safe mode: second look at writes on production and risky statements everywhere.
     const risky = list.map(s => SQL.risk(s.sql)).filter(Boolean);
     const writes = list.filter(s => SQL.isWrite(s.sql));
@@ -1276,7 +1244,7 @@ function queryTab(initial, name) {
         if (r.columns.length) tab.results.push({ sql: statement.sql, r });
         const word = SQL.firstWord(statement.sql);
         if (['CREATE', 'ALTER', 'DROP', 'RENAME', 'TRUNCATE'].includes(word)) schemaChanged = true;
-        if (word === 'USE') used = true;
+        if (D.changesDatabase(statement.sql)) used = true;
       } catch (error) {
         tab.log.push({ sql: statement.sql, ok: false, error: message(error) });
         if (!statement.selection && statement.start !== undefined) {
@@ -1294,9 +1262,8 @@ function queryTab(initial, name) {
     status(failed ? failed.error : `${plural(tab.log.length, 'statement')} in ${total} ms.`, !!failed);
     tab.selected = failed || !tab.results.length ? 'messages' : tab.results.length - 1;
     renderResults();
-    if (used) {
-      try { const r = await q('SELECT DATABASE()'); ws.database = r.rows[0][0] || ''; await loadDatabases(); await loadObjects(); } catch { /* ignore */ }
-    } else if (schemaChanged) await loadObjects();
+    if (used) await refreshCurrent();
+    else if (schemaChanged) await loadObjects();
   }
 
   function renderResults() {
@@ -1425,9 +1392,10 @@ function quickOpen() {
   const list = h('ul', { role: 'listbox' });
   const entries = [
     ...ws.tables.map(t => ({ icon: t.view ? '◫' : '▦', label: t.name, note: t.view ? 'view' : compact(t.rows), run: () => openTable(t.name) })),
-    ...ws.routines.map(r => ({ icon: 'ƒ', label: r.name, note: r.type.toLowerCase(), run: () => showRoutine(r) })),
+    ...ws.routines.map(r => ({ icon: 'ƒ', label: r.label ?? r.name, note: r.type.toLowerCase(), run: () => showRoutine(r) })),
     ...store.data.favorites.map(f => ({ icon: '☆', label: f.name, note: 'saved query', run: () => newQuery(f.sql, f.name) })),
-    ...ws.databases.filter(d => d !== ws.database).map(d => ({ icon: '⛁', label: d, note: 'switch database', run: () => useDatabase(d) })),
+    ...ws.databases.filter(d => d !== ws.database).map(d => ({ icon: '⛁', label: d, note: `switch ${D.schemaWord}`, run: () => useDatabase(d) })),
+    ...ws.otherDatabases.map(d => ({ icon: '⛁', label: d, note: 'switch database', run: () => useDatabase('\u0001' + d) })),
     { icon: '⌨', label: 'New SQL query', note: '⌥⌘N', run: () => newQuery() },
   ];
   let index = 0;
@@ -1473,14 +1441,7 @@ function bindWorkspace() {
       first?.click();
     } else if (event.key === 'Escape') { event.target.value = ''; renderSidebar(); }
   });
-  $('#new-table').addEventListener('click', () => newQuery(`CREATE TABLE \`new_table\` (
-  \`id\` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
-  \`name\` VARCHAR(255) NOT NULL,
-  \`created_at\` TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
-  \`updated_at\` TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-  PRIMARY KEY (\`id\`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-`, 'New table'));
+  $('#new-table').addEventListener('click', () => newQuery(D.newTable, 'New table'));
   // Sidebar width.
   $('#sidebar-resizer').addEventListener('mousedown', event => {
     event.preventDefault();

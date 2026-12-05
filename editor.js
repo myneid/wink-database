@@ -171,14 +171,14 @@
       const { value, selectionStart: at, selectionEnd } = this.area;
       if (at !== selectionEnd) return this.closePopup();
       const before = value.slice(0, at);
-      const match = before.match(/(?:`?([\w$]+)`?\.)?`?([\w$]*)$/);
+      const match = before.match(/(?:[`"]?([\w$]+)[`"]?\.)?[`"]?([\w$]*)$/);
       const prefix = match[2] || '';
       const owner = match[1];
       if (!force && !owner && prefix.length < 2) return this.closePopup();
       const source = this.options.completions?.() || {};
       const statement = SQL().statementAt(value, at)?.sql || value;
       const aliases = {};
-      for (const m of statement.matchAll(/\b(?:from|join|update|into|table)\s+(?:`?[\w$]+`?\.)?`?([\w$]+)`?(?:\s+(?:as\s+)?`?([\w$]+)`?)?/gi)) {
+      for (const m of statement.matchAll(/\b(?:from|join|update|into|table)\s+(?:[`"]?[\w$]+[`"]?\.)?[`"]?([\w$]+)[`"]?(?:\s+(?:as\s+)?[`"]?([\w$]+)[`"]?)?/gi)) {
         aliases[m[1].toLowerCase()] = m[1];
         if (m[2] && !SQL().KEYWORDS.has(m[2].toUpperCase())) aliases[m[2].toLowerCase()] = m[1];
       }

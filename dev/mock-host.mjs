@@ -1,6 +1,7 @@
 // Development host: serves the app in a normal browser and stands in for
-// Wink's `blink.database` bridge. Queries go through the same Swift MySQL
-// client Wink and Blink use (built from a Wink checkout on first run).
+// Wink's `blink.database` bridge. Queries go through the same Swift MySQL,
+// PostgreSQL and SQLite clients Wink and Blink use (built from a Wink
+// checkout on first run).
 //
 //   node dev/mock-host.mjs            # http://127.0.0.1:8790
 //   WINK_SOURCES=/path/to/wink PORT=9000 node dev/mock-host.mjs
@@ -22,7 +23,8 @@ const winkSources = path.resolve(process.env.WINK_SOURCES || path.resolve(root, 
 const helperPath = path.join(here, '.build', 'database-dev-helper');
 
 function buildHelper() {
-  const sources = ['tools/database-dev-helper.swift', 'Sources/DatabaseURL.swift', 'Sources/MySQLClient.swift', 'Sources/DatabaseBridge.swift']
+  const sources = ['tools/database-dev-helper.swift', 'Sources/DatabaseURL.swift', 'Sources/MySQLClient.swift', 'Sources/PostgresClient.swift',
+    'Sources/SQLiteClient.swift', 'Sources/DatabaseBridge.swift']
     .map(f => path.join(winkSources, f));
   const missing = sources.find(f => !fs.existsSync(f));
   if (missing) throw new Error(`Wink sources not found (${missing}). Set WINK_SOURCES to a Wink checkout.`);
@@ -37,22 +39,32 @@ const storePath = path.join(here, '.connections.json');
 
 const load = () => { try { return JSON.parse(fs.readFileSync(storePath, 'utf8')); } catch { return []; } };
 const save = list => fs.writeFileSync(storePath, JSON.stringify(list, null, 2), { mode: 0o600 });
-const publicView = c => ({ ...c, password: undefined, hasPassword: !!c.password, title: c.name || `${c.database || c.user} on ${c.host}` });
+const publicView = c => ({ kind: 'mysql', ...c, password: undefined, hasPassword: !!c.password,
+  title: c.name || (c.kind === 'sqlite' ? path.basename(c.database) : `${c.database || c.user} on ${c.host}`) });
 
 function parseURL(text) {
   let t = text.trim().replace(/^[A-Z_][A-Z0-9_]*=/, '').replace(/^["']|["']$/g, '').replace(/^jdbc:/i, '');
-  const m = /^(mysql|mariadb|mysql2):\/\/(?:(.*)@)?([^/?:]+)(?::(\d+))?(?:\/([^?]*))?(?:\?(.*))?$/i.exec(t);
-  if (!m) throw new Error('Paste a URL such as mysql://user:password@host:3306/database.');
+  const lite = /^sqlite3?:(?:\/\/)?([^?]*)(?:\?(.*))?$/i.exec(t);
+  if (lite) {
+    const params = new URLSearchParams(lite[2] || '');
+    const file = decodeURIComponent(lite[1]).replace(/^\/+/, '/').replace(/^~/, process.env.HOME);
+    if (!file.startsWith('/')) throw new Error('Use a full path, e.g. sqlite:///Users/me/app.db.');
+    return { id: randomUUID(), kind: 'sqlite', name: params.get('name') || '', database: file, readOnly: /^(1|true)$/i.test(params.get('readonly') || ''),
+      environment: params.get('env') || '', color: '', host: '', port: 0, user: '', password: '', ssh: '', ssl: false };
+  }
+  const m = /^(mysql|mariadb|mysql2|postgres|postgresql|pgsql):\/\/(?:(.*)@)?([^/?:]+)(?::(\d+))?(?:\/([^?]*))?(?:\?(.*))?$/i.exec(t);
+  if (!m) throw new Error('Paste a URL such as mysql://user:password@host:3306/database, postgres://… or sqlite:///path.');
+  const kind = /^(postgres|postgresql|pgsql)$/i.test(m[1]) ? 'postgres' : 'mysql';
   const [user = '', password = ''] = (m[2] || '').split(/:(.*)/s).map(decodeURIComponent);
   const params = new URLSearchParams(m[6] || '');
   return {
-    id: randomUUID(), name: params.get('name') || '', host: m[3], port: Number(m[4] || 3306), user, password,
+    id: randomUUID(), kind, name: params.get('name') || '', host: m[3], port: Number(m[4] || (kind === 'postgres' ? 5432 : 3306)), user, password,
     database: decodeURIComponent(m[5] || ''), ssh: params.get('ssh') || '', readOnly: /^(1|true)$/i.test(params.get('readonly') || ''),
-    ssl: /^(1|true)$/i.test(params.get('ssl') || ''), environment: params.get('env') || '', color: '',
+    ssl: /^(1|true|require)$/i.test(params.get('ssl') || params.get('sslmode') || ''), environment: params.get('env') || '', color: '',
   };
 }
 
-// One helper process = one MySQL session, like a Wink tab.
+// One helper process = one database session, like a Wink tab.
 let session = null;
 function startHelper() {
   const child = spawn(helperPath, [], { stdio: ['pipe', 'pipe', 'inherit'] });
@@ -86,7 +98,8 @@ function startHelper() {
 async function openSession(c, database = c.database) {
   session?.child?.kill();
   const helper = startHelper();
-  const info = await helper.send({ op: 'connect', connection: { host: c.host, port: c.port, user: c.user, password: c.password, database, ssl: c.ssl, readOnly: c.readOnly } });
+  const info = await helper.send({ op: 'connect', connection: { kind: c.kind || 'mysql', host: c.host, port: c.port, user: c.user, password: c.password,
+    database: c.kind === 'sqlite' ? c.database : database, ssl: c.ssl, readOnly: c.readOnly } });
   session = { ...helper, c, thread: info.thread, database: info.database || '' };
   return info;
 }
@@ -104,7 +117,10 @@ const methods = {
   },
   duplicate: ({ id }) => { const c = load().find(x => x.id === id); const copy = { ...c, id: randomUUID(), name: (c.name || c.host) + ' copy' }; save([...load(), copy]); return publicView(copy); },
   remove: ({ id }) => { save(load().filter(c => c.id !== id)); return true; },
-  copyURL: ({ id }) => { const c = load().find(x => x.id === id); return `mysql://${encodeURIComponent(c.user)}@${c.host}:${c.port}/${c.database}`; },
+  copyURL: ({ id }) => {
+    const c = load().find(x => x.id === id);
+    return c.kind === 'sqlite' ? `sqlite://${c.database}` : `${c.kind === 'postgres' ? 'postgresql' : 'mysql'}://${encodeURIComponent(c.user)}@${c.host}:${c.port}/${c.database}`;
+  },
   open: async ({ id }) => {
     const c = load().find(x => x.id === id);
     if (!c) throw new Error('That connection no longer exists.');
@@ -119,7 +135,7 @@ const methods = {
     if (!session) throw new Error('Open a connection first.');
     if (!session.child) await openSession(session.c, session.database);
     const reply = await session.send({ op: 'query', sql, params, maxRows, maxCell });
-    if (/^\s*use\s/i.test(sql)) session.database = (await session.send({ op: 'query', sql: 'SELECT DATABASE()' })).rows[0][0];
+    if ('_database' in reply) { session.database = reply._database; delete reply._database; }
     return reply;
   },
   execute: async ({ statements }) => {

@@ -1,7 +1,8 @@
 'use strict';
 // SQL helpers with no DOM: quoting, statement splitting, highlighting tokens,
 // filters and the statements that save grid edits. Loaded by index.html and
-// by tests/sql.test.cjs.
+// by tests/sql.test.cjs. The dialect (mysql, postgres or sqlite) follows the
+// open connection: setDialect() switches quoting, comments and filters.
 
 (function (root) {
   const KEYWORDS = new Set(`ADD ALL ALTER ANALYZE AND AS ASC AUTO_INCREMENT BEGIN BETWEEN BIGINT BINARY BLOB BOOLEAN BOTH BY CALL CASCADE CASE
@@ -11,13 +12,22 @@
     INTERVAL INTO IS JOIN JSON KEY KEYS KILL LAST LEADING LEFT LIKE LIMIT LOCK LONGTEXT MEDIUMINT MEDIUMTEXT MODIFY NATURAL NOT NULL OFFSET
     ON OR ORDER OUTER PRIMARY PROCEDURE PROCESSLIST REFERENCES REGEXP RENAME REPLACE RESTRICT RETURNS REVOKE RIGHT ROLLBACK ROW ROWS SCHEMA
     SELECT SET SHOW SMALLINT START STATUS TABLE TABLES TEMPORARY TEXT THEN TIME TIMESTAMP TINYINT TINYTEXT TO TRAILING TRANSACTION TRIGGER
-    TRUE TRUNCATE UNION UNIQUE UNSIGNED UPDATE USE USING VALUES VARCHAR VARIABLES VIEW WHEN WHERE WITH XOR YEAR ZEROFILL`.split(/\s+/));
+    TRUE TRUNCATE UNION UNIQUE UNSIGNED UPDATE USE USING VALUES VARCHAR VARIABLES VIEW WHEN WHERE WITH XOR YEAR ZEROFILL
+    ALWAYS ARRAY AUTOINCREMENT BIGSERIAL BYTEA CONFLICT DO EXCEPT GENERATED IDENTITY ILIKE INTERSECT JSONB LATERAL MATERIALIZED NOTHING
+    OVER PARTITION PRAGMA RECURSIVE RETURNING ROWID SEARCH_PATH SEQUENCE SERIAL TIMESTAMPTZ UUID VACUUM WINDOW WITHOUT`.split(/\s+/));
 
   const FUNCTIONS = new Set(`ABS AVG COALESCE CONCAT CONCAT_WS COUNT CURDATE CURTIME DATE_ADD DATE_FORMAT DATE_SUB DATEDIFF FIND_IN_SET
     FLOOR GREATEST GROUP_CONCAT HEX IFNULL INSTR JSON_ARRAY JSON_EXTRACT JSON_OBJECT JSON_UNQUOTE LCASE LEAST LENGTH LOCATE LOWER LPAD LTRIM
-    MAX MD5 MIN MOD NOW NULLIF RAND ROUND RPAD RTRIM SHA1 SHA2 SUBSTR SUBSTRING SUM TRIM UCASE UNHEX UNIX_TIMESTAMP UPPER UUID`.split(/\s+/));
+    MAX MD5 MIN MOD NOW NULLIF RAND ROUND RPAD RTRIM SHA1 SHA2 SUBSTR SUBSTRING SUM TRIM UCASE UNHEX UNIX_TIMESTAMP UPPER UUID
+    ARRAY_AGG DATE_TRUNC DATETIME DENSE_RANK EXTRACT GENERATE_SERIES JSON_AGG JSONB_BUILD_OBJECT JULIANDAY LAG LEAD PRINTF RANDOM RANK
+    ROW_NUMBER STRFTIME STRING_AGG TO_CHAR TYPEOF`.split(/\s+/));
 
-  const ident = name => '`' + String(name).replaceAll('`', '``') + '`';
+  let dialect = 'mysql';
+  /** mysql (also MariaDB), postgres or sqlite. */
+  const setDialect = name => { dialect = ['postgres', 'sqlite'].includes(name) ? name : 'mysql'; };
+  const getDialect = () => dialect;
+
+  const ident = name => dialect === 'mysql' ? '`' + String(name).replaceAll('`', '``') + '`' : '"' + String(name).replaceAll('"', '""') + '"';
   const qualified = (db, table) => (db ? ident(db) + '.' : '') + ident(table);
 
   /** A literal for display (previews, copy as SQL). Queries bind params instead. */
@@ -25,6 +35,7 @@
     if (value === null || value === undefined) return 'NULL';
     if (typeof value === 'object' && value.$expr) return value.$expr;
     if (typeof value === 'number' || typeof value === 'bigint') return String(value);
+    if (dialect !== 'mysql') return "'" + String(value).replaceAll("'", "''") + "'";
     return "'" + String(value).replace(/[\0\n\r\b\t\\'\x1a]/g, ch => ({
       '\0': '\\0', '\n': '\\n', '\r': '\\r', '\b': '\\b', '\t': '\\t', '\\': '\\\\', "'": "\\'", '\x1a': '\\Z' }[ch])) + "'";
   }
@@ -44,24 +55,38 @@
     let i = 0;
     const n = sql.length;
     const push = (type, start) => tokens.push({ type, text: sql.slice(start, i), start });
+    const mysql = dialect === 'mysql';
     while (i < n) {
       const start = i;
       const c = sql[i], d = sql[i + 1];
-      if (c === '-' && d === '-' && (i + 2 >= n || /\s/.test(sql[i + 2])) || c === '#') {
+      const dollar = dialect === 'postgres' && c === '$' && !/[\w$]/.test(sql[i - 1] || '') && /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(i, i + 64));
+      if (c === '-' && d === '-' && (!mysql || i + 2 >= n || /\s/.test(sql[i + 2])) || (c === '#' && mysql)) {
         while (i < n && sql[i] !== '\n') i++;
         push('comment', start);
       } else if (c === '/' && d === '*') {
-        const end = sql.indexOf('*/', i + 2);
-        i = end < 0 ? n : end + 2;
+        if (dialect === 'postgres') {               // nested comments
+          let depth = 0;
+          do {
+            if (sql[i] === '/' && sql[i + 1] === '*') { depth++; i += 2; } else if (sql[i] === '*' && sql[i + 1] === '/') { depth--; i += 2; } else i++;
+          } while (depth > 0 && i < n);
+        } else {
+          const end = sql.indexOf('*/', i + 2);
+          i = end < 0 ? n : end + 2;
+        }
         push('comment', start);
+      } else if (dollar) {                          // $$ … $$ and $tag$ … $tag$
+        const end = sql.indexOf(dollar[0], i + dollar[0].length);
+        i = end < 0 ? n : end + dollar[0].length;
+        push('string', start);
       } else if (c === "'" || c === '"' || c === '`') {
+        const escapes = c !== '`' && (mysql || (c === "'" && /[eE]/.test(sql[i - 1] || '') && !/\w/.test(sql[i - 2] || '')));
         i++;
         while (i < n) {
-          if (sql[i] === '\\' && c !== '`') { i += 2; continue; }
+          if (sql[i] === '\\' && escapes) { i += 2; continue; }
           if (sql[i] === c) { if (sql[i + 1] === c) { i += 2; continue; } i++; break; }
           i++;
         }
-        push(c === '`' ? 'ident' : 'string', start);
+        push(c === '`' || (c === '"' && !mysql) ? 'ident' : 'string', start);
       } else if (/\s/.test(c)) {
         while (i < n && /\s/.test(sql[i])) i++;
         push('space', start);
@@ -99,10 +124,17 @@
         out.push({ sql: trimmed, start: from + lead, end: from + lead + trimmed.length });
       }
     };
+    // SQLite trigger bodies hold statements: BEGIN … ; … END is one statement.
+    const inTrigger = at => {
+      if (dialect !== 'sqlite') return false;
+      const words = tokens.filter(x => x.start >= start && x.start < at && (x.type === 'keyword' || x.type === 'word')).map(x => x.text.toUpperCase());
+      if (words[0] !== 'CREATE' || !words.slice(1, 4).includes('TRIGGER')) return false;
+      return words.includes('BEGIN') && words[words.length - 1] !== 'END';
+    };
     while (i < tokens.length) {
       const t = tokens[i];
       const lineStart = t.start === 0 || text[t.start - 1] === '\n';
-      if (t.type !== 'space' && lineStart && /^delimiter$/i.test(t.text)) {
+      if (dialect === 'mysql' && t.type !== 'space' && lineStart && /^delimiter$/i.test(t.text)) {
         pushStatement(start, t.start);
         const lineEnd = text.indexOf('\n', t.start);
         const line = text.slice(t.start, lineEnd < 0 ? text.length : lineEnd);
@@ -111,7 +143,7 @@
         while (i < tokens.length && tokens[i].start < start) i++;
         continue;
       }
-      if (delimiter === ';' ? t.type === 'semi' : (t.type !== 'string' && t.type !== 'comment' && t.type !== 'ident' && text.startsWith(delimiter, t.start))) {
+      if (delimiter === ';' ? t.type === 'semi' && !inTrigger(t.start) : (t.type !== 'string' && t.type !== 'comment' && t.type !== 'ident' && text.startsWith(delimiter, t.start))) {
         pushStatement(start, t.start);
         start = t.start + delimiter.length;
         while (i < tokens.length && tokens[i].start < start) i++;
@@ -134,6 +166,7 @@
   const firstWord = sql => (scan(sql).find(t => !['space', 'comment', 'op'].includes(t.type))?.text || '').toUpperCase();
 
   const READS = new Set(['SELECT', 'SHOW', 'DESCRIBE', 'DESC', 'EXPLAIN', 'USE', 'WITH', 'HELP', 'TABLE', 'VALUES']);
+  // Fine for WITH … UPDATE in PostgreSQL too: risk() still looks at UPDATE without WHERE.
   const isWrite = sql => !READS.has(firstWord(sql));
 
   /** Why a statement deserves a second look before it runs, or null. */
@@ -156,6 +189,8 @@
     ['empty', 'is empty'], ['not empty', 'is not empty'], ['regexp', 'matches regexp']];
 
   const likeEscape = v => String(v).replace(/[\\%_]/g, '\\$&');
+  // MySQL and PostgreSQL escape LIKE patterns with \ by default; SQLite needs ESCAPE.
+  const escapeClause = () => dialect === 'sqlite' ? " ESCAPE '\\'" : '';
 
   /** {column, op, value} → {sql, params}. column '*' means any column; '' with op 'raw' is raw SQL. */
   function filterClause(filter, columns) {
@@ -164,19 +199,23 @@
     if (filter.column === '' || op === 'raw') return value.trim() ? { sql: '(' + value + ')', params: [] } : null;
     if (filter.column === '*') {
       if (['null', 'not null', 'empty', 'not empty'].includes(op) || !String(value).length) return null;
-      const parts = columns.map(c => filterClause({ column: c, op, value }, columns)).filter(Boolean);
+      const parts = columns.map(c => filterClause({ column: c, op, value, any: true }, columns)).filter(Boolean);
       return parts.length ? { sql: '(' + parts.map(p => p.sql).join(' OR ') + ')', params: parts.flatMap(p => p.params) } : null;
     }
     const col = ident(filter.column);
-    const text = `CAST(${col} AS CHAR)`;
+    const text = dialect === 'mysql' ? `CAST(${col} AS CHAR)` : `CAST(${col} AS TEXT)`;
+    // PostgreSQL won't compare a number with 'abc', so "any column" compares text there.
+    const compared = dialect === 'postgres' && filter.any ? text : col;
+    const like = dialect === 'postgres' ? 'ILIKE' : 'LIKE';
+    const esc = escapeClause();
     switch (op) {
       case '=': case '!=': case '<': case '>': case '<=': case '>=':
-        return { sql: `${col} ${op} ?`, params: [value] };
-      case 'contains': return { sql: `${text} LIKE ?`, params: ['%' + likeEscape(value) + '%'] };
-      case 'not contains': return { sql: `${text} NOT LIKE ?`, params: ['%' + likeEscape(value) + '%'] };
-      case 'starts': return { sql: `${text} LIKE ?`, params: [likeEscape(value) + '%'] };
-      case 'ends': return { sql: `${text} LIKE ?`, params: ['%' + likeEscape(value)] };
-      case 'regexp': return { sql: `${text} REGEXP ?`, params: [value] };
+        return { sql: `${compared} ${op} ?`, params: [value] };
+      case 'contains': return { sql: `${text} ${like} ?${esc}`, params: ['%' + likeEscape(value) + '%'] };
+      case 'not contains': return { sql: `${text} NOT ${like} ?${esc}`, params: ['%' + likeEscape(value) + '%'] };
+      case 'starts': return { sql: `${text} ${like} ?${esc}`, params: [likeEscape(value) + '%'] };
+      case 'ends': return { sql: `${text} ${like} ?${esc}`, params: ['%' + likeEscape(value)] };
+      case 'regexp': return { sql: dialect === 'postgres' ? `${text} ~* ?` : `${text} REGEXP ?`, params: [value] };
       case 'in': case 'not in': {
         const items = String(value).split(',').map(v => v.trim()).filter(v => v.length);
         if (!items.length) return null;
@@ -188,8 +227,8 @@
       }
       case 'null': return { sql: `${col} IS NULL`, params: [] };
       case 'not null': return { sql: `${col} IS NOT NULL`, params: [] };
-      case 'empty': return { sql: `(${col} IS NULL OR ${col} = '')`, params: [] };
-      case 'not empty': return { sql: `(${col} IS NOT NULL AND ${col} <> '')`, params: [] };
+      case 'empty': return { sql: `(${col} IS NULL OR ${text} = '')`, params: [] };
+      case 'not empty': return { sql: `(${col} IS NOT NULL AND ${text} <> '')`, params: [] };
       default: return null;
     }
   }
@@ -204,8 +243,8 @@
   /**
    * changes: [{kind:'update', key:{col:val}, values:{col:val}},
    *           {kind:'insert', values:{col:val}}, {kind:'delete', key:{col:val}}]
-   * key holds the primary key (or every original column when there's none,
-   * with LIMIT 1). Values may be {$expr:'DEFAULT'} etc.
+   * key holds the primary key (or, in MySQL, every original column when
+   * there's none, with LIMIT 1). Values may be {$expr:'DEFAULT'} etc.
    */
   function changeStatements(db, table, changes, { limitOne = false } = {}) {
     const target = qualified(db, table);
@@ -239,7 +278,7 @@
     }
     for (const change of changes.filter(c => c.kind === 'insert')) {
       const cols = Object.keys(change.values);
-      if (!cols.length) { out.push({ sql: `INSERT INTO ${target} () VALUES ()`, params: [] }); continue; }
+      if (!cols.length) { out.push({ sql: dialect === 'mysql' ? `INSERT INTO ${target} () VALUES ()` : `INSERT INTO ${target} DEFAULT VALUES`, params: [] }); continue; }
       const params = [];
       const vals = cols.map(c => value(change.values[c], params));
       out.push({ sql: `INSERT INTO ${target} (${cols.map(ident).join(', ')}) VALUES (${vals.join(', ')})`, params });
@@ -303,7 +342,7 @@
     return out.replace(/ +\n/g, '\n').replace(/\(\s+/g, '(').replace(/\s+\)/g, ')').replace(/\s+,/g, ',').trim() + '\n';
   }
 
-  const api = { KEYWORDS, FUNCTIONS, OPERATORS, ident, qualified, literal, inline, scan, split, statementAt, firstWord, isWrite, risk,
+  const api = { KEYWORDS, FUNCTIONS, OPERATORS, setDialect, getDialect, ident, qualified, literal, inline, scan, split, statementAt, firstWord, isWrite, risk,
     filterClause, whereClause, changeStatements, plain, csv, tsvRows, json, inserts, format, base64Hex };
   if (typeof module !== 'undefined') module.exports = api;
   else root.SQL = api;
