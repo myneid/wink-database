@@ -37,12 +37,13 @@ tab to quit). `dbw <connection name>` connects straight away, as does
   `name=…`, `statusColor=…`. PostgreSQL: `postgres://` or
   `postgresql://user:password@host:5432/db` (`sslmode=require`), and TablePlus
   `postgres+ssh://…`. SQLite: `sqlite:///full/path/to/file.db` or
-  `sqlite:~/file.db`. If your clipboard holds a URL, it's prefilled.
+  `sqlite:~/file.db` (with `?ssh=alias`, a file on that host). If your
+  clipboard holds a URL, it's prefilled.
 - **Over SSH** lists your hosts. Wink tunnels with its own ssh config (Blink's
   hosts and keys, `~/.ssh/config`, jump hosts); Blink uses its own SSH client
   with your Blink keys (jump hosts aren't supported there yet).
   With SSH, *Host* is the database host as seen from that server (usually
-  `127.0.0.1`).
+  `127.0.0.1`). For SQLite, the file is on that server.
 - Passwords are kept in the Keychain and never reach this app's web page. **Copy URL…** in a connection's ⋯ menu exports it, with or without the
   password.
 
@@ -61,6 +62,13 @@ tab to quit). `dbw <connection name>` connects straight away, as does
   change a column's type), and foreign keys come from the `CREATE TABLE`
   statement. `REGEXP` works in filters and queries. Tables without a primary
   key are read-only.
+- **SQLite over SSH**: pick a host under *Over SSH* and give the file's path
+  on that server (`~/` for your home there). The host runs its own `sqlite3`
+  (3.37 or newer, which most current Linux and macOS have) in safe mode, so
+  no shell commands, other files or extensions; dot commands are refused.
+  ⌘. stops a running query and reconnects. Results in the SQL tab are
+  read-only there (the shell doesn't say which table a column came from);
+  table tabs edit as usual.
 
 ## Using it
 
