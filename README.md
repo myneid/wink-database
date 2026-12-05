@@ -13,6 +13,7 @@ or newer and on Blink builds with the Apps `database` capability; nothing else
 needs installing (the hosts speak MySQL and PostgreSQL natively and open
 SQLite files with the system library). PostgreSQL and SQLite need a host
 with the 0.4 database bridge (Wink after 0.9.5); older hosts offer MySQL only.
+SQLite over SSH needs Wink 0.10.4 or newer, or a Blink build that has it.
 Wink builds before 0.9.4 get a single read-only connection.
 
 ## Opening it
